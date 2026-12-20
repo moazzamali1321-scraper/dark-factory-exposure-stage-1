@@ -11,16 +11,20 @@ Within those rules the planner tries to make the quarter's loss (spec §11) smal
   that some newer released version closes. Every such pair is a candidate, so taking the
   `min(slots, candidates)` best ones always satisfies rule 4.
 * For each pair it picks the target version that leaves the least risk behind: it sums the
-  weight of every advisory of that package the target would still be (or newly become)
-  exposed to, including new exposures with fresh fix-by days, and prefers the newest version
+  expected weight of every advisory of that package the target would still be (or newly
+  become) exposed to, new exposures getting fresh fix-by days, and prefers the newest version
   among equals.
-* A pair's value is the risk the upgrade removes over the days until the deployment's next
-  window, when it could next be upgraded. Each day's weight uses the overdue factor of that
-  day and the expected exploit factor from the advisory's `likelihood` (spec §7), so an
-  exposure about to go overdue, or likely to be exploited, ranks higher.
+* A pair's value is the expected weight the upgrade removes over the next `HORIZON_DAYS`
+  days. Each day's weight uses that day's overdue factor and an expected exploit factor from
+  the advisory's `likelihood` (spec §7), so exposures about to go overdue, or likely to be
+  exploited, rank higher than today's weight alone would put them.
 
-`STRATEGY = "baseline"` (environment `PLANNER=baseline`) plays the starting policy of
-spec §14 instead, for comparison.
+The horizon and the tie-break were chosen by playing world_1 quarters (seeds 1 to 5): a
+7-day horizon beat 1, 3, 14, 30 and 60 days and "until the next window"; newest-first beat
+oldest-first; spending spare slots on upgrades that close nothing did not help.
+
+`PLANNER=baseline` in the environment plays the starting policy of spec §14 instead, for
+comparison.
 """
 from __future__ import annotations
 
@@ -30,7 +34,8 @@ import os
 from .rules import EXPLOITED_FACTOR, OVERDUE_FACTOR, fix_by, weight
 
 STRATEGY = os.environ.get("PLANNER", "risk")
-EXPLOIT_MEAN_DAYS = 10.0   # mean delay of exploitation after publication used for estimates
+HORIZON_DAYS = 7
+EXPLOIT_MEAN_DAYS = 10.0   # assumed mean delay from publication to exploitation
 
 
 def make_plan(state, day: int, slots: int) -> list[dict]:
@@ -45,14 +50,6 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
 def windowed(deployment, day: int) -> bool:
     """Whether `day` is in the deployment's windows (spec §3)."""
     return day % 7 in deployment.windows
-
-
-def next_gap(windows, day: int) -> int:
-    """Days from `day` to the deployment's next window day after it (1 to 7)."""
-    for gap in range(1, 8):
-        if (day + gap) % 7 in windows:
-            return gap
-    return 7
 
 
 def exploit_factor(advisory, day: int, today: int) -> float:
@@ -74,16 +71,16 @@ def exploit_factor(advisory, day: int, today: int) -> float:
     return 1.0 + (EXPLOITED_FACTOR - 1) * chance
 
 
-def horizon_cost(criticality: int, advisory, due: int, today: int, days: int) -> float:
-    """The expected weight of an exposure over `days` days from `today`."""
+def horizon_cost(criticality: int, advisory, due: int, today: int) -> float:
+    """The expected weight of an exposure over the horizon starting `today`."""
     total = 0.0
-    for at in range(today, today + days):
+    for at in range(today, today + HORIZON_DAYS):
         total += (criticality * advisory.severity * exploit_factor(advisory, at, today)
                   * (OVERDUE_FACTOR if at > due else 1))
     return total
 
 
-def risk_plan(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals
+def risk_plan(state, day: int, slots: int) -> list[dict]:
     """The planner described in the module docstring."""
     candidates = []
     for deployment_id in sorted(state.deployments):
@@ -91,38 +88,41 @@ def risk_plan(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too
         held = state.open.get(deployment_id)
         if not held or not windowed(deployment, day):
             continue
-        gap = next_gap(deployment.windows, day)
-        packages: dict[str, list] = {}
+        packages: dict[str, set] = {}
         for advisory_id, exposure in held.items():
-            packages.setdefault(exposure["package"], []).append(advisory_id)
+            packages.setdefault(exposure["package"], set()).add(advisory_id)
         for package in sorted(packages):
-            open_ids = set(packages[package])
-            running = deployment.packages[package]
-            cover = state.cover(package)
-            current = next(c for c in cover if c[1] == running)
-
-            def cost(advisory_ids, crit=deployment.criticality, held=held, gap=gap):
-                total = 0.0
-                for advisory_id in advisory_ids:
-                    advisory = state.advisories[advisory_id]
-                    due = held[advisory_id]["fix_by"] if advisory_id in held \
-                        else fix_by(day, advisory.severity)
-                    total += horizon_cost(crit, advisory, due, day, gap)
-                return total
-
-            now = cost(open_ids)
-            best = None
-            for parsed, text, covering in cover:
-                if parsed <= current[0] or open_ids <= covering:
-                    continue      # not newer, or closes no open exposure
-                value = now - cost(covering)
-                if best is None or (value, parsed) > (best[0], best[1]):
-                    best = (value, parsed, text)
+            best = best_target(state, deployment, held, package, packages[package], day)
             if best is not None:
-                candidates.append((-best[0], deployment_id, package, best[2]))
+                candidates.append((-best[0], deployment_id, package, best[1]))
     candidates.sort()
     return [{"deployment_id": d, "package": p, "version": v}
             for _, d, p, v in candidates[:slots]]
+
+
+def best_target(state, deployment, held, package, open_ids, day):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    """(value, version) of the best upgrade of `package` that closes one of `open_ids`, or
+    None when no newer released version closes any."""
+    def cost(advisory_ids) -> float:
+        total = 0.0
+        for advisory_id in advisory_ids:
+            advisory = state.advisories[advisory_id]
+            due = held[advisory_id]["fix_by"] if advisory_id in held \
+                else fix_by(day, advisory.severity)
+            total += horizon_cost(deployment.criticality, advisory, due, day)
+        return total
+
+    cover = state.cover(package)
+    running = deployment.packages[package]
+    current = next(parsed for parsed, text, _ in cover if text == running)
+    now, best = cost(open_ids), None
+    for parsed, text, covering in cover:
+        if parsed <= current or open_ids <= covering:
+            continue          # not newer, or closes no open exposure
+        value = now - cost(covering)
+        if best is None or (value, parsed) > (best[0], best[2]):
+            best = (value, text, parsed)
+    return None if best is None else best[:2]
 
 
 def baseline_plan(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals
@@ -134,10 +134,10 @@ def baseline_plan(state, day: int, slots: int) -> list[dict]:  # pylint: disable
             continue
         for advisory_id, exposure in held.items():
             advisory = state.advisories[advisory_id]
-            running = next(c for c in state.cover(exposure["package"])
-                           if c[1] == exposure["version"])
-            target = next((text for parsed, text, covering in state.cover(exposure["package"])
-                           if parsed > running[0] and advisory_id not in covering), None)
+            cover = state.cover(exposure["package"])
+            running = next(parsed for parsed, text, _ in cover if text == exposure["version"])
+            target = next((text for parsed, text, covering in cover
+                           if parsed > running and advisory_id not in covering), None)
             if target is None:
                 continue
             w = weight(deployment.criticality, advisory.severity, advisory.exploited_day,
