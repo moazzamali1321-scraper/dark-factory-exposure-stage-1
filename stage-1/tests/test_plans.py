@@ -145,5 +145,49 @@ class RandomRules(ServiceCase):
                     self.assertEqual(closers, [], f"day {day}: {e} could be closed")
 
 
+class Volume(ServiceCase):
+    """The largest load spec §2 allows answers well inside the 1 s limit."""
+
+    def test_worst_case_volume(self):
+        import time  # pylint: disable=import-outside-toplevel
+        from helpers import RESET as base  # pylint: disable=import-outside-toplevel
+        teams = [{"team_id": f"t{i}", "token": f"vt{i}"} for i in range(20)]
+        deployments = [{"deployment_id": f"dep{i:03d}", "team_id": f"t{i % 20}",
+                        "criticality": 5, "windows": [0, 1]} for i in range(300)]
+        self.ok(self.call("POST", "/_test/reset", body={
+            **base, "teams": teams, "deployments": deployments}), 204)
+        state = self.service.state
+        # load through effects directly: the request path is covered elsewhere
+        for p in range(100):
+            for v in range(30):
+                state.apply({"type": "release", "package": f"pkg{p:03d}",
+                             "version": f"1.{v}.0", "day": 0})
+        for a in range(600):
+            state.apply({"type": "advisory", "advisory": {
+                "advisory_id": f"ADV{a:04d}", "package": f"pkg{a % 100:03d}",
+                "ranges": [{"introduced": f"1.{a // 100}.0",
+                            "fixed": f"1.{29 - a // 100 * 2}.0"}],
+                "severity": 95, "likelihood": 900, "day": 0}})
+        for i in range(300):
+            state.apply({"type": "scan", "deployment_id": f"dep{i:03d}", "day": 0,
+                         "packages": [{"package": f"pkg{(i + j) % 100:03d}",
+                                       "version": "1.6.0"} for j in range(30)]})
+        self.assertEqual(state.keys, sorted((d, a) for d, held in state.open.items()
+                                            for a in held))
+        timings = {}
+        for name, call in (("plan", lambda: self.post("/plans", OPS, {"day": 1,
+                                                                       "slots": 1000})),
+                           ("summary", lambda: self.get("/summary")),
+                           ("exposures", lambda: self.get("/exposures?limit=500&after=dep150/x")),
+                           ("team", lambda: self.get("/exposures?limit=500", "vt3"))):
+            started = time.perf_counter()
+            status, answer = call()
+            timings[name] = time.perf_counter() - started
+            self.assertIn(status, (200, 201), answer)
+        self.assertEqual(self.ok(self.get("/summary"))["open_exposures"], 54000)
+        for name, seconds in timings.items():
+            self.assertLess(seconds, 0.5, f"{name} took {seconds:.2f}s")
+
+
 if __name__ == "__main__":
     unittest.main()

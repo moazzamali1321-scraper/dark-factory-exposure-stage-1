@@ -85,6 +85,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.highest = 0
         self.responses: dict[str, dict] = {}      # caller -> key -> stored response
         self.cover_cache: dict[str, list] = {}    # package -> [(parsed, text, {advisory})]
+        self.group_cache: dict[str, list] = {}    # package -> cover, newest per set
+        self.keys: list[tuple] = []               # (deployment, advisory) open, sorted
+        self.parts: dict[str, tuple] = {}         # deployment -> its share of the summary
 
     # ---- reset ---------------------------------------------------------------------------
 
@@ -125,7 +128,9 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def accept_day(self, day: int) -> None:
         """Raise the highest accepted day after a 200 or 201 (spec §3)."""
-        self.highest = max(self.highest, day)
+        if day > self.highest:
+            self.highest = day
+            self.parts.clear()          # overdue factors depend on the day
 
     # ---- decisions: check the state a request needs and build its effect -------------------
 
@@ -208,6 +213,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         bisect.insort(self.releases.setdefault(package, []), (parse_version(text), text))
         self.released.add((package, text))
         self.cover_cache.pop(package, None)
+        self.group_cache.pop(package, None)
         return {"release": {"package": package, "version": text, "day": fx["day"]}}
 
     def _apply_advisory(self, fx: dict) -> dict:
@@ -215,6 +221,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.advisories[advisory.advisory_id] = advisory
         self.by_package.setdefault(advisory.package, []).append(advisory.advisory_id)
         self.cover_cache.pop(advisory.package, None)
+        self.group_cache.pop(advisory.package, None)
         for deployment_id in sorted(self.deployments):
             running = self.deployments[deployment_id].packages.get(advisory.package)
             if running is not None and inside(parse_version(running), advisory.parsed):
@@ -224,6 +231,7 @@ class State:  # pylint: disable=too-many-instance-attributes
     def _apply_exploited(self, fx: dict) -> dict:
         advisory = self.advisories[fx["advisory_id"]]
         advisory.exploited_day = fx["day"]
+        self.parts.clear()
         return {"advisory": advisory.view()}
 
     def _apply_scan(self, fx: dict) -> dict:
@@ -238,7 +246,7 @@ class State:  # pylint: disable=too-many-instance-attributes
                 if inside(parsed, self.advisories[advisory_id].parsed):
                     holding[advisory_id] = running
         for advisory_id in [a for a in held if a not in holding]:
-            del held[advisory_id]
+            self._close(deployment.deployment_id, advisory_id)
         for advisory_id, running in holding.items():
             if advisory_id in held:
                 held[advisory_id]["version"] = running
@@ -251,6 +259,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         deployment = self.deployments[fx["deployment_id"]]
         if "criticality" in fx:
             deployment.criticality = fx["criticality"]
+            self.parts.pop(deployment.deployment_id, None)
         if "windows" in fx:
             deployment.windows = list(fx["windows"])
         return {"deployment": deployment.view()}
@@ -265,6 +274,13 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.open[deployment_id][advisory.advisory_id] = {
             "package": advisory.package, "version": running, "opened_day": day,
             "fix_by": fix_by(day, advisory.severity)}
+        bisect.insort(self.keys, (deployment_id, advisory.advisory_id))
+        self.parts.pop(deployment_id, None)
+
+    def _close(self, deployment_id: str, advisory_id: str) -> None:
+        del self.open[deployment_id][advisory_id]
+        del self.keys[bisect.bisect_left(self.keys, (deployment_id, advisory_id))]
+        self.parts.pop(deployment_id, None)
 
     # ---- reads ------------------------------------------------------------------------
 
@@ -277,24 +293,32 @@ class State:  # pylint: disable=too-many-instance-attributes
                 "exploited": self.advisories[advisory_id].exploited_day is not None,
                 "overdue": self.highest > e["fix_by"]}
 
-    def exposure_keys(self, deployment_ids) -> list[tuple[str, str]]:
-        """(deployment, advisory) of the open exposures of `deployment_ids`, in order."""
-        return sorted((d, a) for d in deployment_ids for a in self.open.get(d, ()))
-
     def summary(self) -> dict:
-        """GET /summary (spec §11)."""
+        """GET /summary (spec §11). Each deployment's share is kept until its exposures or
+        criticality change, an advisory is flagged, or the day moves on."""
+        totals = [0, 0, 0, 0]
+        for deployment_id in self.open:
+            part = self.parts.get(deployment_id)
+            if part is None:
+                part = self._part(deployment_id)
+                self.parts[deployment_id] = part
+            for index, value in enumerate(part):
+                totals[index] += value
+        return {"day": self.highest, "open_exposures": totals[0], "overdue": totals[1],
+                "exploited_open": totals[2], "risk": totals[3]}
+
+    def _part(self, deployment_id: str) -> tuple:
+        """(open, overdue, exploited, risk) of one deployment on the highest day."""
         day, count, overdue, exploited, risk = self.highest, 0, 0, 0, 0
-        for deployment_id, held in self.open.items():
-            criticality = self.deployments[deployment_id].criticality
-            for advisory_id, e in held.items():
-                advisory = self.advisories[advisory_id]
-                count += 1
-                overdue += day > e["fix_by"]
-                exploited += advisory.exploited_day is not None
-                risk += weight(criticality, advisory.severity, advisory.exploited_day,
-                               e["fix_by"], day)
-        return {"day": day, "open_exposures": count, "overdue": overdue,
-                "exploited_open": exploited, "risk": risk}
+        criticality = self.deployments[deployment_id].criticality
+        for advisory_id, e in self.open[deployment_id].items():
+            advisory = self.advisories[advisory_id]
+            count += 1
+            overdue += day > e["fix_by"]
+            exploited += advisory.exploited_day is not None
+            risk += weight(criticality, advisory.severity, advisory.exploited_day,
+                           e["fix_by"], day)
+        return count, overdue, exploited, risk
 
     def cover(self, package: str) -> list:
         """Each released version of `package`, oldest first, with the set of advisories whose
@@ -307,4 +331,16 @@ class State:  # pylint: disable=too-many-instance-attributes
                                                if inside(parsed, a.parsed)))
                       for parsed, text in self.releases.get(package, ())]
             self.cover_cache[package] = cached
+        return cached
+
+    def cover_groups(self, package: str) -> list:
+        """`cover`, keeping only the newest version of each distinct set of covering
+        advisories: [(parsed, text, frozenset(advisory ids))], oldest first."""
+        cached = self.group_cache.get(package)
+        if cached is None:
+            newest = {}
+            for parsed, text, covering in self.cover(package):
+                newest[covering] = (parsed, text, covering)
+            cached = sorted(newest.values())
+            self.group_cache[package] = cached
         return cached

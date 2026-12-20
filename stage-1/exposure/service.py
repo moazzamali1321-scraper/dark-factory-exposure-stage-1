@@ -6,6 +6,7 @@ is applied, written to the journal and synced before its response leaves (spec ย
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -229,7 +230,9 @@ class Service:
     def import_(self, raw):
         """POST /_test/import (spec ยง13)."""
         document = parse_body(raw)
-        if not isinstance(document, dict) or document.get("format") != EXPORT_FORMAT \
+        if not isinstance(document, dict) \
+                or set(document) != {"format", "records", "checksum"} \
+                or document.get("format") != EXPORT_FORMAT \
                 or not isinstance(document.get("records"), list) \
                 or document.get("checksum") != checksum(document["records"]):
             raise invalid("not an export of this service")
@@ -269,12 +272,13 @@ class Service:
         params = parse_qs(query, keep_blank_values=True)
         one = {name: values[-1] for name, values in params.items()}
         if "deployment_id" in one:
-            scope = [self._deployment(one["deployment_id"], caller).deployment_id]
+            only = self._deployment(one["deployment_id"], caller).deployment_id
+            scope = lambda d: d == only  # noqa: E731
         elif caller.startswith("team:"):
             team_id = caller[len("team:"):]
-            scope = [d for d, row in self.state.deployments.items() if row.team_id == team_id]
+            scope = lambda d: self.state.deployments[d].team_id == team_id  # noqa: E731
         else:
-            scope = list(self.state.deployments)
+            scope = None
         limit = 100
         if "limit" in one:
             if not LIMIT_RE.fullmatch(one["limit"]) or not 1 <= int(one["limit"]) <= 500:
@@ -286,9 +290,14 @@ class Service:
             if len(pieces) != 2 or not all(is_id(p) for p in pieces):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = tuple(pieces)
-        keys = self.state.exposure_keys(scope)
-        if after is not None:
-            keys = [k for k in keys if k > after]
-        page = keys[:limit]
+        keys = self.state.keys
+        start = bisect.bisect_right(keys, after) if after is not None else 0
+        page = []
+        for index in range(start, len(keys)):
+            if scope is None or scope(keys[index][0]):
+                if len(page) == limit:
+                    return 200, {"exposures": [self.state.exposure_view(d, a) for d, a in page],
+                                 "has_more": True}
+                page.append(keys[index])
         return 200, {"exposures": [self.state.exposure_view(d, a) for d, a in page],
-                     "has_more": len(keys) > limit}
+                     "has_more": False}

@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 import os
 
-from .rules import EXPLOITED_FACTOR, OVERDUE_FACTOR, fix_by, weight
+from .rules import EXPLOITED_FACTOR, OVERDUE_FACTOR, fix_by, parse_version, weight
 
 STRATEGY = os.environ.get("PLANNER", "risk")
 HORIZON_DAYS = 7
@@ -80,19 +80,44 @@ def horizon_cost(criticality: int, advisory, due: int, today: int) -> float:
     return total
 
 
+class _PlanCache:  # pylint: disable=too-few-public-methods
+    """Memos that live for one plan: the expected cost of one exposure, and the best target
+    for a (package, running version, criticality, open exposures with their fix-by days)."""
+
+    def __init__(self, state, day: int):
+        self.state, self.day = state, day
+        self.costs: dict[tuple, float] = {}
+        self.targets: dict[tuple, tuple | None] = {}
+
+    def cost(self, criticality: int, advisory_id: str, due: int) -> float:
+        """Expected weight of one exposure over the horizon."""
+        key = (criticality, advisory_id, due)
+        found = self.costs.get(key)
+        if found is None:
+            found = horizon_cost(criticality, self.state.advisories[advisory_id], due, self.day)
+            self.costs[key] = found
+        return found
+
+
 def risk_plan(state, day: int, slots: int) -> list[dict]:
     """The planner described in the module docstring."""
+    cache = _PlanCache(state, day)
     candidates = []
     for deployment_id in sorted(state.deployments):
         deployment = state.deployments[deployment_id]
         held = state.open.get(deployment_id)
         if not held or not windowed(deployment, day):
             continue
-        packages: dict[str, set] = {}
+        packages: dict[str, dict] = {}
         for advisory_id, exposure in held.items():
-            packages.setdefault(exposure["package"], set()).add(advisory_id)
+            packages.setdefault(exposure["package"], {})[advisory_id] = exposure["fix_by"]
         for package in sorted(packages):
-            best = best_target(state, deployment, held, package, packages[package], day)
+            key = (package, deployment.packages[package], deployment.criticality,
+                   tuple(sorted(packages[package].items())))
+            if key not in cache.targets:
+                cache.targets[key] = best_target(cache, package, key[1], key[2],
+                                                 packages[package])
+            best = cache.targets[key]
             if best is not None:
                 candidates.append((-best[0], deployment_id, package, best[1]))
     candidates.sort()
@@ -100,23 +125,26 @@ def risk_plan(state, day: int, slots: int) -> list[dict]:
             for _, d, p, v in candidates[:slots]]
 
 
-def best_target(state, deployment, held, package, open_ids, day):  # pylint: disable=too-many-arguments,too-many-positional-arguments
-    """(value, version) of the best upgrade of `package` that closes one of `open_ids`, or
-    None when no newer released version closes any."""
+def best_target(cache, package: str, running: str, criticality: int, open_dues: dict):
+    """(value, version) of the best upgrade of `package` from `running` that closes one of
+    the open exposures `open_dues` ({advisory: fix-by}), or None when no newer released
+    version closes any. Versions with the same set of covering advisories have the same
+    value, so only the newest of each set is weighed."""
+    advisories = cache.state.advisories
+
     def cost(advisory_ids) -> float:
         total = 0.0
         for advisory_id in advisory_ids:
-            advisory = state.advisories[advisory_id]
-            due = held[advisory_id]["fix_by"] if advisory_id in held \
-                else fix_by(day, advisory.severity)
-            total += horizon_cost(deployment.criticality, advisory, due, day)
+            due = open_dues.get(advisory_id)
+            if due is None:
+                due = fix_by(cache.day, advisories[advisory_id].severity)
+            total += cache.cost(criticality, advisory_id, due)
         return total
 
-    cover = state.cover(package)
-    running = deployment.packages[package]
-    current = next(parsed for parsed, text, _ in cover if text == running)
+    open_ids = frozenset(open_dues)
+    current = parse_version(running)
     now, best = cost(open_ids), None
-    for parsed, text, covering in cover:
+    for parsed, text, covering in cache.state.cover_groups(package):
         if parsed <= current or open_ids <= covering:
             continue          # not newer, or closes no open exposure
         value = now - cost(covering)

@@ -79,7 +79,8 @@ class Transfer(ServiceCase):
         document = self.ok(self.get("/_test/export"))
         tampered = json.loads(json.dumps(document))
         tampered["records"][-1]["effect"]["version"] = "9.9.9"
-        for body in ({}, [], {"teams": []}, tampered, {**document, "format": "x"}):
+        for body in ({}, [], {"teams": []}, tampered, {**document, "format": "x"},
+                     {**document, "extra": 1}):
             self.error(self.call("POST", "/_test/import", body=body), 422, "validation_failed")
         self.error(self.call("POST", "/_test/import", raw=b"nope"), 422, "validation_failed")
         self.assertEqual(self.ok(self.get("/summary"))["day"], 4)
