@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16,6 +17,12 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "exposure/1"
     service: Service = None  # set by `serve`
+
+    def setup(self):
+        super().setup()
+        # Headers and body go out as separate writes; without this, Nagle's algorithm and
+        # the client's delayed ACK hold every response back by about 40 ms.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def _answer(self):
         length = self.headers.get("Content-Length")
