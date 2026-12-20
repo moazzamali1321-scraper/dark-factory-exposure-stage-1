@@ -1,0 +1,15 @@
+{
+  "workspace": "D:\\Dark Factory\\band-work\\stage1-run",
+  "sessions": 3,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 494,
+      "cache_write": 592182,
+      "cache_read": 36761564,
+      "output": 191805,
+      "first": "2026-12-20T20:50:45.290Z",
+      "last": "2026-12-20T21:47:13.728Z",
+      "sessions": 3
+    }
+  }
+}
